@@ -1,0 +1,831 @@
+# goosenn.metl -- neural network library subset and causal transformer
+# training benchmark, written in Metal (ParkerrDev/metal-lang).
+#
+# Ported from goosenn (Goose) core pieces:
+#   * Tensor operations: embedding, linear, layer norm, GELU (tanh form),
+#     causal multi-head attention, tied output projection, causal LM loss.
+#   * Reverse pass written by hand (Metal has no runtime autograd tape).
+#   * Optimizer: Adam.
+#
+# Metal has no module system, so the library procs and the benchmark driver
+# share one task file. All storage is fixed-size global words arrays.
+#
+# Model (matches benchmarks/transformer_bench.goose and .py):
+#   vocab 32, dim 32, 2 heads, ffn 64, batch 4, seq 16, 9600 parameters,
+#   100 Adam steps at lr 0.003.
+#
+# Build (native linux/aarch64 from an x86-64 host):
+#   metal-cross build goosenn.metl --io --no-solver --target aarch64 -o bench
+# Run:
+#   ./bench
+
+task {
+  # ---- model sizes ----
+  var nV;
+  var nD;
+  var nF;
+  var nH;
+  var nDH;
+  var nB;
+  var nT;
+
+  # ---- activation and gradient arenas (f32 words) ----
+  words A:f32[36864];
+  words dA:f32[36864];
+
+  # ---- parameters, gradients, Adam state ----
+  words P:f32[12000];
+  words G:f32[12000];
+  words OM:f32[12000];
+  words OV:f32[12000];
+
+  # ---- dataset and scratch ----
+  buf out[512];
+  words ids[64];
+  words dprob_row:f32[64];
+  words exp_row:f32[128];
+
+  # ---- parameter offsets ----
+  var p_emb;
+  var p_embb;
+  var p_ln1g;
+  var p_ln1b;
+  var p_wq;
+  var p_bq;
+  var p_wk;
+  var p_bk;
+  var p_wv;
+  var p_bv;
+  var p_wo;
+  var p_bo;
+  var p_ln2g;
+  var p_ln2b;
+  var p_fc1w;
+  var p_fc1b;
+  var p_fc2w;
+  var p_fc2b;
+
+  # ---- activation offsets ----
+  var a_x;
+  var a_ln1;
+  var a_q;
+  var a_k;
+  var a_v;
+  var a_probs;
+  var a_merged;
+  var a_att;
+  var a_h1;
+  var a_ln2;
+  var a_fc1;
+  var a_gelu;
+  var a_fc2;
+  var a_h2;
+  var a_logits;
+
+  # ---- RNG state for deterministic initialization ----
+  var rng_state;
+
+  # ============================================================
+  # math helpers (Metal tasks expose only sqrt for f32)
+  # ============================================================
+
+  proc expf(x:f32):f32 {
+    if x > 80.0f32 { return 1.0f32; }
+    if x < -80.0f32 { return 0.0f32; }
+    var v = x;
+    var k = 0;
+    while v > 0.3465736f32 {
+      v = v - 0.6931472f32;
+      k = k + 1;
+    }
+    while v < -0.3465736f32 {
+      v = v + 0.6931472f32;
+      k = k - 1;
+    }
+    let r = v;
+    var p = 1.0f32 + r * (1.0f32 + r * (0.5f32 + r * (0.1666667f32 + r * (0.0416667f32 + r * 0.0083333f32))));
+    while k > 0 {
+      p = p * 2.0f32;
+      k = k - 1;
+    }
+    while k < 0 {
+      p = p * 0.5f32;
+      k = k + 1;
+    }
+    return p;
+  }
+
+  proc logf(x:f32):f32 {
+    var m = x;
+    var k = 0;
+    while m > 1.4142136f32 {
+      m = m * 0.5f32;
+      k = k + 1;
+    }
+    while m < 0.7071068f32 {
+      m = m * 2.0f32;
+      k = k - 1;
+    }
+    let u = (m - 1.0f32) / (m + 1.0f32);
+    let u2 = u * u;
+    let l = 2.0f32 * u * (1.0f32 + u2 * (0.3333333f32 + u2 * (0.2f32 + u2 * 0.1428571f32)));
+    return l + f32(k) * 0.6931472f32;
+  }
+
+  proc tanhf(x:f32):f32 {
+    if x > 10.0f32 { return 1.0f32; }
+    if x < -10.0f32 { return -1.0f32; }
+    let e = expf(2.0f32 * x);
+    return (e - 1.0f32) / (e + 1.0f32);
+  }
+
+  # GELU tanh approximation, same constants as goosenn gelu_f.
+  proc gelu_f(x:f32):f32 {
+    let k = 0.044715f32;
+    let c = 0.7978846f32;
+    let inner = c * (x + k * x * x * x);
+    return 0.5f32 * x * (1.0f32 + tanhf(inner));
+  }
+
+  proc gelu_grad_f(x:f32):f32 {
+    let k = 0.044715f32;
+    let c = 0.7978846f32;
+    let x2 = x * x;
+    let inner = c * (x + k * x2 * x);
+    let th = tanhf(inner);
+    let sech2 = 1.0f32 - th * th;
+    return 0.5f32 * (1.0f32 + th) + 0.5f32 * x * sech2 * c * (1.0f32 + 3.0f32 * k * x2);
+  }
+
+  # ============================================================
+  # initialization (deterministic LCG shared with the PyTorch script)
+  # ============================================================
+
+  proc rng_next():f32 {
+    rng_state = bit(rng_state * 1664525 + 1013904223, 4294967295);
+    return f32(rng_state) / (f32(16777216) * 256.0f32);
+  }
+
+  proc init_uniform(off, n, lo:f32, hi:f32) {
+    var i = 0;
+    while i < n {
+      let u = rng_next();
+      P[off + i] = lo + (hi - lo) * u;
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc init_const(off, n, v:f32) {
+    var i = 0;
+    while i < n {
+      P[off + i] = v;
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc init_model() {
+    init_const(p_embb, nV, 0.0f32);
+    init_const(p_ln1g, nD, 1.0f32);
+    init_const(p_ln1b, nD, 0.0f32);
+    init_uniform(p_wq, nD * nD, -0.3061862f32, 0.3061862f32);
+    init_const(p_bq, nD, 0.0f32);
+    init_uniform(p_wk, nD * nD, -0.3061862f32, 0.3061862f32);
+    init_const(p_bk, nD, 0.0f32);
+    init_uniform(p_wv, nD * nD, -0.3061862f32, 0.3061862f32);
+    init_const(p_bv, nD, 0.0f32);
+    init_uniform(p_wo, nD * nD, -0.3061862f32, 0.3061862f32);
+    init_const(p_bo, nD, 0.0f32);
+    init_const(p_ln2g, nD, 1.0f32);
+    init_const(p_ln2b, nD, 0.0f32);
+    init_uniform(p_fc1w, nF * nD, -0.25f32, 0.25f32);
+    init_const(p_fc1b, nF, 0.0f32);
+    init_uniform(p_fc2w, nD * nF, -0.25f32, 0.25f32);
+    init_const(p_fc2b, nD, 0.0f32);
+    return 0;
+  }
+
+  # ============================================================
+  # tensor ops (forward)
+  # ============================================================
+
+  # Y = X @ W^T + b; X is (M,K), W is (N,K), b is (N), Y is (M,N).
+  proc linear_fwd(xo, wo, bo, yo, M, K, N) {
+    var m = 0;
+    while m < M {
+      var n = 0;
+      while n < N {
+        var acc = P[bo + n];
+        var k = 0;
+        while k < K {
+          acc = acc + A[xo + m * K + k] * P[wo + n * K + k];
+          k = k + 1;
+        }
+        A[yo + m * N + n] = acc;
+        n = n + 1;
+      }
+      m = m + 1;
+    }
+    return 0;
+  }
+
+  proc layernorm_fwd(xo, gam, bet, yo, R, C) {
+    var r = 0;
+    while r < R {
+      let base = xo + r * C;
+      var mean = 0.0f32;
+      var c = 0;
+      while c < C {
+        mean = mean + A[base + c];
+        c = c + 1;
+      }
+      mean = mean / f32(C);
+      var v = 0.0f32;
+      c = 0;
+      while c < C {
+        let d = A[base + c] - mean;
+        v = v + d * d;
+        c = c + 1;
+      }
+      v = v / f32(C);
+      let rstd = 1.0f32 / sqrt(v + 0.00001f32);
+      c = 0;
+      while c < C {
+        let xh = (A[base + c] - mean) * rstd;
+        A[yo + r * C + c] = xh * P[gam + c] + P[bet + c];
+        c = c + 1;
+      }
+      r = r + 1;
+    }
+    return 0;
+  }
+
+  proc gelu_fwd(xo, yo, n) {
+    var i = 0;
+    while i < n {
+      A[yo + i] = gelu_f(A[xo + i]);
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc residual_fwd(xo, yo, zo, n) {
+    var i = 0;
+    while i < n {
+      A[zo + i] = A[xo + i] + A[yo + i];
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc embedding_fwd() {
+    var b = 0;
+    while b < nB {
+      var t = 0;
+      while t < nT {
+        let idx = ids[b * nT + t];
+        let src = p_emb + idx * nD;
+        let dst = a_x + (b * nT + t) * nD;
+        var d = 0;
+        while d < nD {
+          A[dst + d] = P[src + d];
+          d = d + 1;
+        }
+        t = t + 1;
+      }
+      b = b + 1;
+    }
+    return 0;
+  }
+
+  proc attn_fwd() {
+    let scale = 1.0f32 / sqrt(f32(nDH));
+    var b = 0;
+    while b < nB {
+      var h = 0;
+      while h < nH {
+        var t = 0;
+        while t < nT {
+          let pbase = a_probs + (b * nH + h) * nT * nT + t * nT;
+          let qt = a_q + (b * nT + t) * nD + h * nDH;
+          var mx = 0.0f32;
+          var s = 0;
+          while s <= t {
+            let ks = a_k + (b * nT + s) * nD + h * nDH;
+            var dot = 0.0f32;
+            var d = 0;
+            while d < nDH {
+              dot = dot + A[qt + d] * A[ks + d];
+              d = d + 1;
+            }
+            let sc = dot * scale;
+            A[pbase + s] = sc;
+            if s == 0 {
+              mx = sc;
+            } else {
+              if sc > mx { mx = sc; }
+            }
+            s = s + 1;
+          }
+          var sum_e = 0.0f32;
+          s = 0;
+          while s <= t {
+            let e = expf(A[pbase + s] - mx);
+            A[pbase + s] = e;
+            sum_e = sum_e + e;
+            s = s + 1;
+          }
+          s = 0;
+          while s <= t {
+            A[pbase + s] = A[pbase + s] / sum_e;
+            s = s + 1;
+          }
+          s = t + 1;
+          while s < nT {
+            A[pbase + s] = 0.0f32;
+            s = s + 1;
+          }
+          var dd = 0;
+          while dd < nDH {
+            var acc = 0.0f32;
+            s = 0;
+            while s < nT {
+              let vs = a_v + (b * nT + s) * nD + h * nDH;
+              acc = acc + A[pbase + s] * A[vs + dd];
+              s = s + 1;
+            }
+            A[a_merged + (b * nT + t) * nD + h * nDH + dd] = acc;
+            dd = dd + 1;
+          }
+          t = t + 1;
+        }
+        h = h + 1;
+      }
+      b = b + 1;
+    }
+    return 0;
+  }
+
+  # ============================================================
+  # losses (causal LM loss writes its logit gradients too)
+  # ============================================================
+
+  proc causal_ce():f32 {
+    var total = 0.0f32;
+    let valid = nB * (nT - 1);
+    let scale = 1.0f32 / f32(valid);
+    var b = 0;
+    while b < nB {
+      var pos = 0;
+      while pos < nT - 1 {
+        let tgt = ids[b * nT + pos + 1];
+        let row = a_logits + (b * nT + pos) * nV;
+        var mx = A[row];
+        var c = 1;
+        while c < nV {
+          if A[row + c] > mx { mx = A[row + c]; }
+          c = c + 1;
+        }
+        var sum_e = 0.0f32;
+        c = 0;
+        while c < nV {
+          let e = expf(A[row + c] - mx);
+          exp_row[c] = e;
+          sum_e = sum_e + e;
+          c = c + 1;
+        }
+        total = total + mx + logf(sum_e) - A[row + tgt];
+        c = 0;
+        while c < nV {
+          let p = exp_row[c] / sum_e;
+          var oh = 0.0f32;
+          if c == tgt { oh = 1.0f32; }
+          dA[row + c] = scale * (p - oh);
+          c = c + 1;
+        }
+        pos = pos + 1;
+      }
+      b = b + 1;
+    }
+    return total * scale;
+  }
+
+  # ============================================================
+  # tensor ops (backward)
+  # ============================================================
+
+  # dX += dY @ W ; dW += dY^T @ X ; db += sum_rows dY
+  proc linear_bwd(xo, wo, go, dxo, dwo, dbo, M, K, N) {
+    var m = 0;
+    while m < M {
+      var k = 0;
+      while k < K {
+        var acc = 0.0f32;
+        var n = 0;
+        while n < N {
+          acc = acc + dA[go + m * N + n] * P[wo + n * K + k];
+          n = n + 1;
+        }
+        dA[dxo + m * K + k] = dA[dxo + m * K + k] + acc;
+        k = k + 1;
+      }
+      m = m + 1;
+    }
+    var n2 = 0;
+    while n2 < N {
+      var k2 = 0;
+      while k2 < K {
+        var acc2 = 0.0f32;
+        var m2 = 0;
+        while m2 < M {
+          acc2 = acc2 + dA[go + m2 * N + n2] * A[xo + m2 * K + k2];
+          m2 = m2 + 1;
+        }
+        G[dwo + n2 * K + k2] = G[dwo + n2 * K + k2] + acc2;
+        k2 = k2 + 1;
+      }
+      var accb = 0.0f32;
+      var m3 = 0;
+      while m3 < M {
+        accb = accb + dA[go + m3 * N + n2];
+        m3 = m3 + 1;
+      }
+      G[dbo + n2] = G[dbo + n2] + accb;
+      n2 = n2 + 1;
+    }
+    return 0;
+  }
+
+  proc layernorm_bwd(xo, gam, go, dxo, dgam, dbet, R, C) {
+    var r = 0;
+    while r < R {
+      let base = xo + r * C;
+      var mean = 0.0f32;
+      var c = 0;
+      while c < C {
+        mean = mean + A[base + c];
+        c = c + 1;
+      }
+      mean = mean / f32(C);
+      var v = 0.0f32;
+      c = 0;
+      while c < C {
+        let d = A[base + c] - mean;
+        v = v + d * d;
+        c = c + 1;
+      }
+      v = v / f32(C);
+      let rstd = 1.0f32 / sqrt(v + 0.00001f32);
+      var sdx = 0.0f32;
+      var sdxh = 0.0f32;
+      c = 0;
+      while c < C {
+        let xh = (A[base + c] - mean) * rstd;
+        let dy = dA[go + r * C + c];
+        let dxh = dy * P[gam + c];
+        sdx = sdx + dxh;
+        sdxh = sdxh + dxh * xh;
+        G[dgam + c] = G[dgam + c] + dy * xh;
+        G[dbet + c] = G[dbet + c] + dy;
+        c = c + 1;
+      }
+      c = 0;
+      while c < C {
+        let xh = (A[base + c] - mean) * rstd;
+        let dxh = dA[go + r * C + c] * P[gam + c];
+        dA[dxo + r * C + c] = dA[dxo + r * C + c] + rstd / f32(C) * (f32(C) * dxh - sdx - xh * sdxh);
+        c = c + 1;
+      }
+      r = r + 1;
+    }
+    return 0;
+  }
+
+  proc gelu_bwd(xo, go, dxo, n) {
+    var i = 0;
+    while i < n {
+      dA[dxo + i] = dA[dxo + i] + dA[go + i] * gelu_grad_f(A[xo + i]);
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc attn_bwd() {
+    let scale = 1.0f32 / sqrt(f32(nDH));
+    var b = 0;
+    while b < nB {
+      var h = 0;
+      while h < nH {
+        var t = 0;
+        while t < nT {
+          let pbase = a_probs + (b * nH + h) * nT * nT + t * nT;
+          let dm_t = a_merged + (b * nT + t) * nD + h * nDH;
+          let dq_t = a_q + (b * nT + t) * nD + h * nDH;
+          let q_t = a_q + (b * nT + t) * nD + h * nDH;
+          var s = 0;
+          while s <= t {
+            let v_s = a_v + (b * nT + s) * nD + h * nDH;
+            var dp = 0.0f32;
+            var d = 0;
+            while d < nDH {
+              dp = dp + dA[dm_t + d] * A[v_s + d];
+              d = d + 1;
+            }
+            dprob_row[s] = dp;
+            d = 0;
+            while d < nDH {
+              dA[v_s + d] = dA[v_s + d] + A[pbase + s] * dA[dm_t + d];
+              d = d + 1;
+            }
+            s = s + 1;
+          }
+          var dot = 0.0f32;
+          s = 0;
+          while s <= t {
+            dot = dot + dprob_row[s] * A[pbase + s];
+            s = s + 1;
+          }
+          s = 0;
+          while s <= t {
+            let dqk = A[pbase + s] * (dprob_row[s] - dot) * scale;
+            let k_s = a_k + (b * nT + s) * nD + h * nDH;
+            var d = 0;
+            while d < nDH {
+              dA[dq_t + d] = dA[dq_t + d] + dqk * A[k_s + d];
+              dA[k_s + d] = dA[k_s + d] + dqk * A[q_t + d];
+              d = d + 1;
+            }
+            s = s + 1;
+          }
+          t = t + 1;
+        }
+        h = h + 1;
+      }
+      b = b + 1;
+    }
+    return 0;
+  }
+
+  proc embedding_bwd() {
+    var b = 0;
+    while b < nB {
+      var t = 0;
+      while t < nT {
+        let idx = ids[b * nT + t];
+        let dst = p_emb + idx * nD;
+        let src = a_x + (b * nT + t) * nD;
+        var d = 0;
+        while d < nD {
+          G[dst + d] = G[dst + d] + dA[src + d];
+          d = d + 1;
+        }
+        t = t + 1;
+      }
+      b = b + 1;
+    }
+    return 0;
+  }
+
+  # ============================================================
+  # optimizer and buffers
+  # ============================================================
+
+  proc zero_grad() {
+    var i = 0;
+    while i < 9600 {
+      G[i] = 0.0f32;
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc zero_dA() {
+    var i = 0;
+    while i < 36864 {
+      dA[i] = 0.0f32;
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc copy_dA(from, to, n) {
+    var i = 0;
+    while i < n {
+      dA[to + i] = dA[from + i];
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  proc adam_step(lr:f32, beta1:f32, beta2:f32, eps:f32, t:i64) {
+    let bc1 = 1.0f32 - expf(f32(t) * logf(beta1));
+    let bc2 = 1.0f32 - expf(f32(t) * logf(beta2));
+    var i = 0;
+    while i < 9600 {
+      let g = G[i];
+      let m = beta1 * OM[i] + (1.0f32 - beta1) * g;
+      let v = beta2 * OV[i] + (1.0f32 - beta2) * g * g;
+      OM[i] = m;
+      OV[i] = v;
+      let mh = m / bc1;
+      let vh = v / bc2;
+      P[i] = P[i] - lr * mh / (sqrt(vh) + eps);
+      i = i + 1;
+    }
+    return 0;
+  }
+
+  # ============================================================
+  # benchmark driver
+  # ============================================================
+
+  proc fixed20(x:f32):i64 {
+    var v = x;
+    var neg = 0;
+    if v < 0.0f32 {
+      v = 0.0f32 - v;
+      neg = 1;
+    }
+    var q = 0;
+    while v >= 1.0f32 {
+      v = v - 1.0f32;
+      q = q + 1;
+    }
+    var i = 0;
+    while i < 20 {
+      v = v * 2.0f32;
+      q = q * 2;
+      if v >= 1.0f32 {
+        v = v - 1.0f32;
+        q = q + 1;
+      }
+      i = i + 1;
+    }
+    if neg == 1 { return 0 - q; }
+    return q;
+  }
+
+  proc micro(x:f32):i64 {
+    let q = fixed20(x);
+    return (q * 1000000) / 1048576;
+  }
+
+  proc main() {
+    nV = 32;
+    nD = 32;
+    nF = 64;
+    nH = 2;
+    nDH = 16;
+    nB = 4;
+    nT = 16;
+
+    p_emb = 0;
+    p_embb = 1024;
+    p_ln1g = 1056;
+    p_ln1b = 1088;
+    p_wq = 1120;
+    p_bq = 2144;
+    p_wk = 2176;
+    p_bk = 3200;
+    p_wv = 3232;
+    p_bv = 4256;
+    p_wo = 4288;
+    p_bo = 5312;
+    p_ln2g = 5344;
+    p_ln2b = 5376;
+    p_fc1w = 5408;
+    p_fc1b = 7456;
+    p_fc2w = 7520;
+    p_fc2b = 9568;
+
+    a_x = 0;
+    a_ln1 = 2048;
+    a_q = 4096;
+    a_k = 6144;
+    a_v = 8192;
+    a_probs = 10240;
+    a_merged = 14336;
+    a_att = 16384;
+    a_h1 = 18432;
+    a_ln2 = 20480;
+    a_fc1 = 22528;
+    a_gelu = 26624;
+    a_fc2 = 30720;
+    a_h2 = 32768;
+    a_logits = 34816;
+
+    # fixed batch ids: (b*7 + t*3) % 32
+    var bi = 0;
+    while bi < nB {
+      var ti = 0;
+      while ti < nT {
+        ids[bi * nT + ti] = (bi * 7 + ti * 3) % nV;
+        ti = ti + 1;
+      }
+      bi = bi + 1;
+    }
+
+    rng_state = 1;
+    init_uniform(p_emb, nV * nD, -0.02f32, 0.02f32);
+    init_model();
+
+    var zi = 0;
+    while zi < 9600 {
+      OM[zi] = 0.0f32;
+      OV[zi] = 0.0f32;
+      zi = zi + 1;
+    }
+
+    let lr = 0.003f32;
+    let eps = 0.0001f32 * 0.0001f32;
+    var first_loss = 0.0f32;
+    var last_loss = 0.0f32;
+    var mid_loss = 0.0f32;
+
+    try let t0 = monotonic() else { return 1; }
+    var step = 0;
+    while step < 100 {
+      zero_grad();
+      zero_dA();
+
+      # forward
+      embedding_fwd();
+      layernorm_fwd(a_x, p_ln1g, p_ln1b, a_ln1, 64, 32);
+      linear_fwd(a_ln1, p_wq, p_bq, a_q, 64, 32, 32);
+      linear_fwd(a_ln1, p_wk, p_bk, a_k, 64, 32, 32);
+      linear_fwd(a_ln1, p_wv, p_bv, a_v, 64, 32, 32);
+      attn_fwd();
+      linear_fwd(a_merged, p_wo, p_bo, a_att, 64, 32, 32);
+      residual_fwd(a_x, a_att, a_h1, 2048);
+      layernorm_fwd(a_h1, p_ln2g, p_ln2b, a_ln2, 64, 32);
+      linear_fwd(a_ln2, p_fc1w, p_fc1b, a_fc1, 64, 32, 64);
+      gelu_fwd(a_fc1, a_gelu, 4096);
+      linear_fwd(a_gelu, p_fc2w, p_fc2b, a_fc2, 64, 64, 32);
+      residual_fwd(a_h1, a_fc2, a_h2, 2048);
+      linear_fwd(a_h2, p_emb, p_embb, a_logits, 64, 32, 32);
+      let loss = causal_ce();
+
+      # backward
+      linear_bwd(a_h2, p_emb, a_logits, a_h2, p_emb, p_embb, 64, 32, 32);
+      copy_dA(a_h2, a_h1, 2048);
+      copy_dA(a_h2, a_fc2, 2048);
+      linear_bwd(a_gelu, p_fc2w, a_fc2, a_gelu, p_fc2w, p_fc2b, 64, 64, 32);
+      gelu_bwd(a_fc1, a_gelu, a_fc1, 4096);
+      linear_bwd(a_ln2, p_fc1w, a_fc1, a_ln2, p_fc1w, p_fc1b, 64, 32, 64);
+      layernorm_bwd(a_h1, p_ln2g, a_ln2, a_h1, p_ln2g, p_ln2b, 64, 32);
+      copy_dA(a_h1, a_att, 2048);
+      linear_bwd(a_merged, p_wo, a_att, a_merged, p_wo, p_bo, 64, 32, 32);
+      attn_bwd();
+      linear_bwd(a_ln1, p_wk, a_k, a_ln1, p_wk, p_bk, 64, 32, 32);
+      linear_bwd(a_ln1, p_wv, a_v, a_ln1, p_wv, p_bv, 64, 32, 32);
+      linear_bwd(a_ln1, p_wq, a_q, a_ln1, p_wq, p_bq, 64, 32, 32);
+      copy_dA(a_h1, a_x, 2048);
+      layernorm_bwd(a_x, p_ln1g, a_ln1, a_x, p_ln1g, p_ln1b, 64, 32);
+      embedding_bwd();
+
+      adam_step(lr, 0.9f32, 0.999f32, eps, step + 1);
+
+      if step == 0 { first_loss = loss; }
+      if step == 50 { mid_loss = loss; }
+      last_loss = loss;
+      step = step + 1;
+    }
+    try let t1 = monotonic() else { return 1; }
+    let elapsed = t1 - t0;
+
+    var n = put(out, 0, "metal transformer_bench");
+    out[n] = 10;
+    n = n + 1;
+    n = put(out, n, "parameters: ");
+    n = putnum(out, n, 9600);
+    out[n] = 10;
+    n = n + 1;
+    n = put(out, n, "steps: ");
+    n = putnum(out, n, 100);
+    out[n] = 10;
+    n = n + 1;
+    n = put(out, n, "loss first micro: ");
+    n = putnum(out, n, micro(first_loss));
+    out[n] = 10;
+    n = n + 1;
+    n = put(out, n, "loss step50 micro: ");
+    n = putnum(out, n, micro(mid_loss));
+    out[n] = 10;
+    n = n + 1;
+    n = put(out, n, "loss last micro: ");
+    n = putnum(out, n, micro(last_loss));
+    out[n] = 10;
+    n = n + 1;
+    n = put(out, n, "time ns: ");
+    n = putnum(out, n, elapsed);
+    out[n] = 10;
+    n = n + 1;
+    n = put(out, n, "ms per step micro: ");
+    n = putnum(out, n, elapsed / 100000);
+    out[n] = 10;
+    n = n + 1;
+    write(1, out, 0, n);
+    return 0;
+  }
+}

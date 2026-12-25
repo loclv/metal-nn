@@ -1,0 +1,12 @@
+# Build artifacts
+/metal_bench
+*.o
+*.elf
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+.DS_Store
