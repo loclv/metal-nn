@@ -1,6 +1,6 @@
 # goosenn in Metal
 
-Port of the `goosenn` core to [Metal](https://github.com/ParkerrDev/metal-lang)
+Port of the [gnn - A small PyTorch-style neural network library](https://github.com/loclv/gnn) core to [Metal](https://github.com/ParkerrDev/metal-lang)
 (`goosenn.metl`), plus the same causal-transformer training benchmark
 as `benchmarks/transformer_bench.{goose,py}` in the goosenn repository.
 
